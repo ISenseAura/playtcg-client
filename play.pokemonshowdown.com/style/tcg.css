@@ -613,7 +613,15 @@
 	max-width: none;
 	flex: 0 0 auto;
 }
-
+.tcg-zone.tcg-active-spot > .tcg-resolving {
+	position: absolute;
+	left: 50%;
+	z-index: 3;
+	display: flex;
+	transform: translateX(calc(50% + 10px));
+}
+.tcg-zone.tcg-active-spot > .tcg-resolving.foe { top: 0; }
+.tcg-zone.tcg-active-spot > .tcg-resolving.me { bottom: 0; }
 .tcg-zone.tcg-bench {
 	display: flex;
 	flex-wrap: nowrap;

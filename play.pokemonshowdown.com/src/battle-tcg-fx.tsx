@@ -23,6 +23,7 @@ import {
 	resolveHitStyle,
 	spotlightPath,
 	SPOTLIGHT_MS,
+	TRAINER_SPOTLIGHT_MS,
 } from "./battle-tcg-flights";
 import {
 	type PkFx,
@@ -115,7 +116,8 @@ export function fxDuration(e: TcgEvent): number {
 	if (t === 'shuffleHand') return fxMs(1200);
 	if (t === 'shuffle') return fxMs(e.from === 'hand' ? 1200 : 500);
 	if (t === 'toDiscard' || t === 'toLost') return 0;
-	if (t === 'trainer' || t === 'stadium' || t === 'stadiumEnd') return fxMs(SPOTLIGHT_MS);
+	if (t === 'trainer') return fxMs(TRAINER_SPOTLIGHT_MS);
+	if (t === 'stadium' || t === 'stadiumEnd') return fxMs(SPOTLIGHT_MS);
 	if (t === 'energy' || t === 'tool') return fxMs(1200);
 	if (t === 'place') return fxMs(1100);
 	if (t === 'evolve') return fxMs(1400);

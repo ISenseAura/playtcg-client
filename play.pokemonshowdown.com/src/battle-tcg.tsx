@@ -20,7 +20,8 @@ import {
 	type CardFlight, type FlightZone, cardFlights, attackHits, attackHitIndexes, hitFromEvent, resolveHitStyle,
 	type FxBeat, aimedHit, visibleHit, attackElement, isHitEvent, skipEvent,
 	type AttackCtx, type FxHit, type FlightZoneKind,
-	SPOTLIGHT_MS, spotlightKeyframes, spotlightWidth, cardInBox, spotlightPath,
+	SPOTLIGHT_MS, TRAINER_SPOTLIGHT_MS,
+	spotlightKeyframes, spotlightWidth, cardInBox, spotlightPath, endsTrainerResolution, trainerMoveTo,
 } from "./battle-tcg-flights";
 import {
 	cardLabel,
@@ -377,6 +378,8 @@ export class TcgBoard extends preact.Component<{
 		}
 		if (this.props.halt !== prev.halt) {
 			this.clearFlights();
+			this.resolving = null;
+			this.resolveBox = {};
 			this.attackCtx = null;
 			this.fxPending = [];
 			this.fxBusy = false;
@@ -862,6 +865,57 @@ export class TcgBoard extends preact.Component<{
 		for (const x of this.inbound) if (x.zone === 'hand' && x.seat === seat) out[x.cardId] = (out[x.cardId] || 0) + 1;
 		return out;
 	}
+	/**
+ 	* the Trainer card whose effect is currently resolving. It stays beside the
+ 	* player's Active Pokemon from when it lands (`resolve`) until its effect
+ 	* finishes (`trainerSettleAt`), then goes to its pile. `parked` is the pile
+	* where the engine already moved the card when it was played, so it stays
+ 	* there until the effect is done. Only one Trainer resolves at a time.
+ 	* It can stay there across multiple batches if the effect is waiting for a
+	* player choice, so we only clear it when the effect finishes or another
+ 	* playback replaces it.
+ 	*/
+	resolving: { cardId: string, seat: number, parked: FlightZoneKind | null } | null = null;
+	resolveBox: { [seat: number]: DOMRect } = {};
+	trainerSettleAt(e: TcgEvent | undefined): FlightZoneKind | 'end' | null {
+		const r = this.resolving;
+		if (!r) return null;
+		if (endsTrainerResolution(e)) return 'end';
+		return r.parked ? null : trainerMoveTo(e, r.cardId);
+	}
+	settleTrainer(to: FlightZoneKind | null) {
+		const r = this.resolving;
+		if (!r) return;
+		this.zoneBox({ zone: 'resolve', seat: r.seat });
+		this.resolving = null;
+		const fx: FxBeat = {
+			kind: 'discard', seat: r.seat, n: 1, ids: [r.cardId], moveFrom: 'resolve', moveTo: to || undefined,
+		};
+		this.expectFlights(fx);
+		this.forceUpdate(() => this.launchFlights(fx));
+	}
+	withoutResolving(p: TcgPlayerView, seat: number, over: boolean): TcgPlayerView {
+		const r = this.resolving;
+		if (!r || over || r.seat !== seat || !p) return p;
+		if (r.parked === 'discard') {
+			const discard = (p.discard || []).slice();
+			const at = discard.lastIndexOf(r.cardId);
+			if (at < 0) return p;
+			discard.splice(at, 1);
+			return { ...p, discard };
+		}
+		if (r.parked === 'lost' && p.lostZone) return { ...p, lostZone: { count: Math.max(0, p.lostZone.count - 1) } };
+		return p;
+	}
+
+	renderResolving(seat: number, side: 'me' | 'foe', over: boolean) {
+		const r = this.resolving;
+		if (!r || over || r.seat !== seat) return null;
+		const landing = this.inbound.some(x => x.zone === 'resolve' && x.seat === seat);
+		return <div class={`tcg-resolving ${side}`}>
+			<TcgCardFace cardId={r.cardId} size="lg" incoming={landing} onInspect={this.openInspect} />
+		</div>;
+	}
 	prizePile(seat: number): HTMLElement | null {
 		const side = seat === this.viewSeat() ? 'me' : 'foe';
 		return this.tableEl?.querySelector<HTMLElement>(`.tcg-prizes.${side}`) ||
@@ -928,6 +982,11 @@ export class TcgBoard extends preact.Component<{
 			return shown(monEl) || (z.iid && this.lastMonBox[z.iid]) || q(`.tcg-active-spot.${side}`);
 		}
 		case 'stadium': return q('[data-drop="stadium"]');
+		case 'resolve': {
+			const b = q(`.tcg-resolving.${side}`);
+			if (b) this.resolveBox[z.seat] = b;
+			return b || this.resolveBox[z.seat] || null;
+		}
 		// the middle of the board has no box of its own: launchSpotlight places it
 		case 'center': return null;
 		case 'hand': {
@@ -961,7 +1020,7 @@ export class TcgBoard extends preact.Component<{
 		plan.forEach((f, k) => {
 			const fl = after ? { ...f, delay: f.delay + after } : f;
 			const flew = fl.spotlight ?
-				this.launchSpotlight(fl, box, fxMs(SPOTLIGHT_MS), keys[k]) :
+				this.launchSpotlight(fl, box, fxMs(fl.to.zone === 'resolve' ? TRAINER_SPOTLIGHT_MS : SPOTLIGHT_MS), keys[k]) :
 				this.launchFlight(fl, box, ms, keys[k]);
 			if (!flew) {
 				this.landInbound(keys[k]);
@@ -1273,6 +1332,7 @@ export class TcgBoard extends preact.Component<{
 		if (events?.length) this.haltJump = false;
 		if (!events?.length || PS.prefs.noanim) {
 			this.playedFlipKey = this.props.fxKey;
+			if (events?.length) this.resolving = null;
 			if (!this.fxBusy) this.clearFx();
 			return;
 		}
@@ -1423,6 +1483,8 @@ export class TcgBoard extends preact.Component<{
 		const step = () => {
 			this.spotlightStep = null;
 			while (i < events.length && (skipEvent(events, i) || consumedHits[i])) {
+				// the `request` that ends a played Trainer's effect is skipped, but its card goes to its pile first
+				if (this.trainerSettleAt(events[i])) break;
 				this.props.onEvent?.(events[i]);
 				// an attack's results land in playHit, when the hit connects
 				if (!isHitEvent(events[i].type)) this.foldEvents(events, i);
@@ -1430,6 +1492,21 @@ export class TcgBoard extends preact.Component<{
 			}
 			if (i >= events.length) {
 				this.finishFx();
+				return;
+			}
+			// the played Trainer beside the Active goes to its pile once its effect is done, before what comes next. a card
+			// that waited (`keepInHand`) goes with its own move, which is this event
+			const settles = this.trainerSettleAt(events[i]);
+			if (settles) {
+				let to = this.resolving!.parked;
+				if (settles !== 'end') {
+					to = settles;
+					this.props.onEvent?.(events[i]);
+					this.foldEvents(events, i);
+					i++;
+				}
+				this.settleTrainer(to);
+				this.later(step, to ? fxMs(620) : 0);
 				return;
 			}
 			const e = events[i];
@@ -1520,7 +1597,9 @@ export class TcgBoard extends preact.Component<{
 			const pileMove = (t?: string) => t === 'toDiscard' || t === 'toLost' || t === 'fromDiscard';
 			const rides = (k: number) => pileMove(events[k]?.type) && !spotlightPath(events, k) &&
 				// a played card's beat takes only that card's own move out of play; the effect's moves come after it
-				(!fx.spotlight || !!events[k].ids?.includes(fx.cardId || ''));
+				(!fx.spotlight || !!events[k].ids?.includes(fx.cardId || '')) &&
+				// the move that settles a held Trainer is its own beat (see above)
+				!this.trainerSettleAt(events[k]);
 			if (pileMove(e.type) && !fx.spotlight) {
 				let j = i + 1;
 				while (j < events.length && rides(j)) {
@@ -1559,6 +1638,13 @@ export class TcgBoard extends preact.Component<{
 				if (j > i + 1) this.foldEvents(events, j - 1);
 				for (let k = i + 1; k < j; k++) ridePile.push(fxFor(events[k], events, k, players, you, shown));
 				advance = j - i;
+			}
+			// a played Trainer flies to beside its player's Active and waits there while its effect resolves. the engine
+			// moved it to its pile as it was played (that move rode this beat), so the pile leaves it out till then
+			if (e.type === 'trainer' && fx.spotlight && fx.moveTo === 'resolve' && fx.cardId) {
+				let parked: FlightZoneKind | null = null;
+				for (let k = i + 1; k < i + advance && !parked; k++) parked = trainerMoveTo(events[k], fx.cardId);
+				this.resolving = { cardId: fx.cardId, seat: fx.seat === 1 ? 1 : 0, parked };
 			}
 			if (e.type === 'place') {
 				const nxt = events[i + advance];
@@ -1679,7 +1765,7 @@ export class TcgBoard extends preact.Component<{
 			if (fx.spotlight) this.spotlightStep = step;
 			show(fx, e, ridePile, e.type === 'ko' ? fxMs(700) : 0);
 			let wait = Math.max(fx.kind === 'drawEffect' ? fxMs(1400) : fxDuration(e), BEAT_MS);
-			if (fx.spotlight) wait = Math.max(wait, fxMs(SPOTLIGHT_MS));
+			if (fx.spotlight) wait = Math.max(wait, fxMs(fx.moveTo === 'resolve' ? TRAINER_SPOTLIGHT_MS : SPOTLIGHT_MS));
 			if (e.type === 'request' && (e.kind === 'search' || e.kind === 'mulligan' || e.kind === 'mulliganDraw') &&
 				actorIsYou((e.waiting?.[0]), you)) wait = 80;
 			if (e.type === 'shuffle' && e.from !== 'hand') wait = fxMs(500);
@@ -3542,8 +3628,10 @@ export class TcgBoard extends preact.Component<{
 		this.rememberMons(view);
 		noteTcgCardNames(snap);
 		if (view !== snap) noteTcgCardNames(view);
-		const me = this.withoutInbound(view.players[meIndex], meIndex);
-		const foe = this.withoutInbound(view.players[foeIndex], foeIndex);
+		// a held Trainer is never shown once the game is over: its pile has it, as the result says
+		const gameOver = view.status === 'over' || view.status === 'aborted';
+		const me = this.withoutResolving(this.withoutInbound(view.players[meIndex], meIndex), meIndex, gameOver);
+		const foe = this.withoutResolving(this.withoutInbound(view.players[foeIndex], foeIndex), foeIndex, gameOver);
 		if (!me || !foe) {
 			return <div class="tcg-table"><div class="tcg-felt"></div><p class="tcg-waiting">Waiting for TCG snapshot…</p></div>;
 		}
@@ -3959,6 +4047,7 @@ export class TcgBoard extends preact.Component<{
 									onInspect={this.openInspect}
 									onAttachBrowse={this.openAttachBrowse}
 								/>
+								{this.renderResolving(foeIndex, 'foe', gameOver)}
 							</div>
 						</div>
 						<div class="tcg-side right">
@@ -4084,6 +4173,7 @@ export class TcgBoard extends preact.Component<{
 									onInspect={this.openInspect}
 									onAttachBrowse={this.openAttachBrowse}
 								/>
+								{this.renderResolving(meIndex, 'me', gameOver)}
 							</div>
 							<div class="tcg-zone tcg-bench me">
 								{padBench(me.bench).map((mon, i) => {

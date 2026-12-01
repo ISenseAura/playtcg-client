@@ -76,8 +76,13 @@ export type FxBeat = {
 	spotlight?: boolean,
 };
 
-/** `stadium`: the Stadium spot. `center`: the middle of the board, where a played card is shown largest */
-export type FlightZoneKind = 'hand' | 'deck' | 'discard' | 'lost' | 'prizes' | 'zone' | 'mon' | 'stadium' | 'center';
+/**
+ * `stadium`: the Stadium spot. `center`: the middle of the board, where a played card is shown largest. `resolve`:
+ * beside the player's active pokemon where a played Trainer waits while its effect resolves
+ * (basically copying TCG live's animation)
+ */
+export type FlightZoneKind = 'hand' | 'deck' | 'discard' | 'lost' | 'prizes' | 'zone' | 'mon' | 'stadium' | 'center' |
+	'resolve';
 
 export type AttackCtx = {
 	iid: string,
@@ -97,6 +102,8 @@ export type CardFlight = {
 };
 
 export const SPOTLIGHT_MS = 1400;
+/** a played Trainer's flight to beside its Active */
+export const TRAINER_SPOTLIGHT_MS = 850;
 
 export type SpotlightPath = { cardId: string, seat: number, from: FlightZoneKind, to: FlightZoneKind };
 
@@ -121,8 +128,9 @@ function leftPlayTo(events: TcgEvent[], j: number, cardId: string): { to: Flight
 
 /**
  * The flight of a played Trainer or Stadium, based on the batch events. No guessing.
- * - `trainer`: hand to wherever the engine next moves it. If waiting on a choice, it
- *   stays in the middle.
+ * - `trainer`: hand to beside its player's Active Pokémon, where it waits while its effect resolves (`resolve`). The
+ *   engine moves it to its pile as it's played, before the effect; the board holds it there till the effect is done
+ *   (`endsTrainerResolution`), then sends it to that pile.
  * - `stadium`: hand to the Stadium spot.
  * - `stadiumEnd`: Stadium spot to its owner's discard pile or Lost Zone.
  * - Chaotic Swell: hand to discard if the incoming Stadium is discarded on play.
@@ -134,8 +142,7 @@ export function spotlightPath(events: TcgEvent[], i: number): SpotlightPath | nu
 	if (e.type === 'trainer' || e.type === 'stadium') {
 		if (!e.cardId || (e.seat !== 0 && e.seat !== 1)) return null;
 		if (e.type === 'stadium') return { cardId: e.cardId, seat: e.seat, from: 'hand', to: 'stadium' };
-		const went = leftPlayTo(events, i + 1, e.cardId);
-		return { cardId: e.cardId, seat: went?.seat ?? e.seat, from: 'hand', to: went?.to || 'center' };
+		return { cardId: e.cardId, seat: e.seat, from: 'hand', to: 'resolve' };
 	}
 	if (e.type === 'stadiumEnd') {
 		if (!e.cardId) return null;
@@ -156,6 +163,32 @@ export function spotlightPath(events: TcgEvent[], i: number): SpotlightPath | nu
 			}
 		}
 	}
+	return null;
+}
+
+export function endsTrainerResolution(e: TcgEvent | undefined): boolean {
+	if (!e) return false;
+	if (e.type === 'request') {
+		return e.kind === 'turn' || e.kind === 'setup' || e.kind === 'over' || e.kind === 'aborted';
+	}
+	return e.type === 'turn' || e.type === 'checkup' || e.type === 'over' || e.type === 'gameEnd' ||
+		e.type === 'trainer' || e.type === 'stadium';
+}
+
+/**
+ * where the played Trainer card goes after its effect finishes. It can go to the
+ * discard pile, Lost Zone, back to hand (keepInHand), or deck.
+ * Cards discarded from hand also use from: 'play', so the board should only
+ * handle the move caused by playing the Trainer itself or resolving a Trainer
+ * that was waiting (see TcgBoard.resolving).
+ */
+export function trainerMoveTo(e: TcgEvent | undefined, cardId: string): FlightZoneKind | null {
+	if (!e || !cardId || !Array.isArray(e.ids) || !e.ids.includes(cardId)) return null;
+	if ((e.type === 'toDiscard' || e.type === 'toLost') && e.from === 'play') {
+		return e.type === 'toLost' ? 'lost' : 'discard';
+	}
+	if (e.type === 'find' && e.revealed && !e.from && !e.iid) return 'hand';
+	if (e.type === 'toDeck') return 'deck';
 	return null;
 }
 
